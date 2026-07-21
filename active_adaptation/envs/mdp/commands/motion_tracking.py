@@ -1073,6 +1073,8 @@ class MotionTrackingComplianceCommand(MotionTrackingCommand):
         modify_resample_countdown_steps: int = 5000,
         modify_resample_prob: float = 0.75,
         force_threshold_range: Sequence[float] = (10.0, 20.0),
+        force_mode: str = "compliance_default",
+        azimuth_range_rad: Sequence[float] = (-3.141592653589793, 3.141592653589793),
         *args,
         **kwargs,
     ):
@@ -1091,6 +1093,15 @@ class MotionTrackingComplianceCommand(MotionTrackingCommand):
         self.force_threshold_max = float(force_threshold_range[1])
         self.force_threshold = torch.zeros((self.num_envs, 1), dtype=torch.float32, device=self.device)
         self.force_kp = torch.zeros((self.num_envs, 1), dtype=torch.float32, device=self.device)
+        # --- Part 2: planar / vertical push-force selector (see planar_force_design.md) ---
+        self.force_mode = str(force_mode)
+        assert self.force_mode in ("compliance_default", "planar", "vertical"), (
+            f"force_mode must be one of compliance_default|planar|vertical, got {self.force_mode!r}"
+        )
+        self.azimuth_min = float(azimuth_range_rad[0])
+        self.azimuth_max = float(azimuth_range_rad[1])
+        # per-env world-XY push direction (planar mode); sampled at reset()
+        self.push_azimuth = torch.zeros((self.num_envs, 1), dtype=torch.float32, device=self.device)
         self._motion_modified_mask = torch.zeros(
             (self.num_envs, 1), dtype=torch.bool, device=self.device
         )
@@ -1223,6 +1234,12 @@ class MotionTrackingComplianceCommand(MotionTrackingCommand):
         self.upper_force_applied[env_ids] = 0.0
         self.torso_force_applied[env_ids] = 0.0
         self.torso_torque_applied[env_ids] = 0.0
+        if self.force_mode == "planar":
+            # windowed per-env world-XY azimuth, constant over the compliance episode
+            self.push_azimuth[env_ids] = (
+                torch.rand((env_ids.numel(), 1), device=self.device, dtype=torch.float32)
+                * (self.azimuth_max - self.azimuth_min) + self.azimuth_min
+            )
 
     def before_update(self):
         super().before_update()
@@ -1238,27 +1255,47 @@ class MotionTrackingComplianceCommand(MotionTrackingCommand):
             )
         self._motion_modified_mask = self.dataset.get_slice_modified_mask(None, self.t, steps=1)
     
+    @staticmethod
+    def _planar_vertical_push(force_mode: str, mag: torch.Tensor, azimuth: torch.Tensor, n_keypoints: int) -> torch.Tensor:
+        """World-frame per-hand push force for planar/vertical force modes.
+
+        Pure function (no self / sim state) so it is unit-testable on CPU.
+        Args:
+            force_mode: "planar" or "vertical".
+            mag:     [N,1] magnitude per env (= force_threshold).
+            azimuth: [N,1] world-XY azimuth per env (radians); used only for "planar".
+            n_keypoints: number of hand keypoints to broadcast to.
+        Returns:
+            [N, n_keypoints, 3] world-frame force. planar -> Z==0; vertical -> X==Y==0, Z<0.
+        """
+        if force_mode == "planar":
+            dir_w = torch.cat([torch.cos(azimuth), torch.sin(azimuth), torch.zeros_like(azimuth)], dim=-1)
+        elif force_mode == "vertical":
+            z = torch.zeros_like(azimuth)
+            dir_w = torch.cat([z, z, -torch.ones_like(azimuth)], dim=-1)
+        else:
+            raise ValueError(f"_planar_vertical_push called with force_mode={force_mode!r}")
+        f_w = (mag * dir_w).unsqueeze(1).expand(-1, n_keypoints, 3)
+        return f_w.contiguous()
+
     def step(self, substep):
         super().step(substep)
-        raw_target_pos_torso = quat_apply_inverse(
-            self._motion.body_quat_w[:, 0, self.torso_idx_motion],
-            self._motion_original.body_pos_w[:, 0, self.upper_force_keypoint_idx_motion]
-            - self._motion.body_pos_w[:, 0, self.torso_idx_motion],
-        )
-        modified_target_pos_torso = quat_apply_inverse(self._motion.body_quat_w[:, 0, self.torso_idx_motion], self._motion.body_pos_w[:, 0, self.upper_force_keypoint_idx_motion] - self._motion.body_pos_w[:, 0, self.torso_idx_motion])
+        active_force_mask = self.compliance_flag & self._motion_modified_mask[:, 0]
+        if self.force_mode in ("planar", "vertical"):
+            # Part 2: direct sampled push in WORLD frame; magnitude = force_threshold (matched to
+            # the compliance_flag_obs cue). Gated by the SAME active_force_mask as the baseline.
+            push_w = self._planar_vertical_push(
+                self.force_mode, self.force_threshold, self.push_azimuth,
+                len(self.upper_force_keypoint_idx_asset),
+            ).clone()
+            push_w[~active_force_mask] = 0.0
+            self.upper_force_applied[:] = push_w
+        else:
+            self._step_compliance_default_force(active_force_mask)
+        # ---- common: torque + net-wrench limiter + torso compensation + write (unchanged) ----
         current_target_pos_torso = quat_apply_inverse(
             self.asset.data.body_link_quat_w[:, self.torso_idx_asset],
             self.asset.data.body_link_pos_w[:, self.upper_force_keypoint_idx_asset] - self.asset.data.body_link_pos_w[:, self.torso_idx_asset]
-        )
-
-        upper_force_applied_torso = clamp_norm(
-            (modified_target_pos_torso - raw_target_pos_torso) * self.force_kp.unsqueeze(-1), self.force_threshold.unsqueeze(-1)
-        ) + clamp_norm((modified_target_pos_torso - current_target_pos_torso) * 100, 5.0)
-        active_force_mask = self.compliance_flag & self._motion_modified_mask[:, 0]
-        upper_force_applied_torso[~active_force_mask] = 0.0
-        self.upper_force_applied[:] = quat_apply(
-            self.asset.data.body_link_quat_w[:, self.torso_idx_asset],
-            upper_force_applied_torso
         )
         dist = add_spherical_noise(torch.zeros_like(current_target_pos_torso), 0.02)
         torque_pull = self.upper_force_applied.cross(dist, dim=-1)
@@ -1278,8 +1315,29 @@ class MotionTrackingComplianceCommand(MotionTrackingCommand):
         torque_all = torch.cat([torque_pull, self.torso_torque_applied.unsqueeze(1)], dim=1)
         body_ids_all = torch.cat([self.upper_force_keypoint_idx_asset, self.torso_idx_asset], dim=0)
         self.asset.write_external_wrench_to_sim(forces=force_all, torques=torque_all, body_ids=body_ids_all)
-        
-    
+
+    def _step_compliance_default_force(self, active_force_mask):
+        """Original compliance spring force (unchanged from the baseline)."""
+        raw_target_pos_torso = quat_apply_inverse(
+            self._motion.body_quat_w[:, 0, self.torso_idx_motion],
+            self._motion_original.body_pos_w[:, 0, self.upper_force_keypoint_idx_motion]
+            - self._motion.body_pos_w[:, 0, self.torso_idx_motion],
+        )
+        modified_target_pos_torso = quat_apply_inverse(self._motion.body_quat_w[:, 0, self.torso_idx_motion], self._motion.body_pos_w[:, 0, self.upper_force_keypoint_idx_motion] - self._motion.body_pos_w[:, 0, self.torso_idx_motion])
+        current_target_pos_torso = quat_apply_inverse(
+            self.asset.data.body_link_quat_w[:, self.torso_idx_asset],
+            self.asset.data.body_link_pos_w[:, self.upper_force_keypoint_idx_asset] - self.asset.data.body_link_pos_w[:, self.torso_idx_asset]
+        )
+
+        upper_force_applied_torso = clamp_norm(
+            (modified_target_pos_torso - raw_target_pos_torso) * self.force_kp.unsqueeze(-1), self.force_threshold.unsqueeze(-1)
+        ) + clamp_norm((modified_target_pos_torso - current_target_pos_torso) * 100, 5.0)
+        upper_force_applied_torso[~active_force_mask] = 0.0
+        self.upper_force_applied[:] = quat_apply(
+            self.asset.data.body_link_quat_w[:, self.torso_idx_asset],
+            upper_force_applied_torso
+        )
+
     def debug_draw(self):
         super().debug_draw()
         if self.compliance_flag.any():

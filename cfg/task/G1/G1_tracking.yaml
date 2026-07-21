@@ -78,6 +78,14 @@ command:
     root_ang_vel: 0.1
     joint_pos: 0.1
     joint_vel: 0.1
+  # --- Part 2: hand-force direction (see planar_force_design.md / D2.1) ---
+  #   planar             -> horizontal push in world XY (this run)
+  #   vertical           -> straight-down payload (matched-magnitude control, Part 3)
+  #   compliance_default -> original arbitrary-direction compliance spring
+  # Magnitude budget = force_threshold_range (default 10-20 N), identical for planar & vertical,
+  # so the vertical-vs-planar A/B differs ONLY in direction.
+  force_mode: planar
+  azimuth_range_rad: [-3.141592653589793, 3.141592653589793]   # full in-plane direction
 
 observation:
   policy:
